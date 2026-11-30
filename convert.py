@@ -17,33 +17,42 @@ HOST = re.compile(rf"{LABEL}(?:\.{LABEL})+")
 WILDCARD = re.compile(rf"([a-z0-9-]*\*[a-z0-9*-]*)\.({HOST.pattern})")
 AUTHORITY = r"(\[[0-9a-f:.]+\]|[a-z0-9.*-]+)"
 DOMAIN_ANCHOR = re.compile(r"\|\|" + AUTHORITY + r"(.*)")
-URL_ANCHOR = re.compile(r"\|?https?://" + AUTHORITY + r"(.*)")
-REGEX_HOST_SUFFIX = re.compile(
-    r"/\^https\?:\\/\\/\(\?=\.\*\?\([a-z0-9|]+\)\)"
-    r"\[a-z0-9\.-\]\+\\\.([a-z0-9-]+(?:\\\.[a-z0-9-]+)+)\$/?"
-)
+URL_ANCHOR = re.compile(r"(\|https?://|http://)" + AUTHORITY + r"(.*)")
+HOST_ENDINGS = ("", "^", "^|")
 
 
 @dataclass(frozen=True)
-class ExceptionScope:
-    host: str = ""
-    mode: str = "any"
+class HostRule:
+    kind: str
+    host: str
+    scheme: str = ""
 
-    def matches_host(self, host):
-        if self.mode == "exact":
-            return host == self.host
-        if self.mode == "subdomains":
-            return host.endswith("." + self.host)
-        if self.mode == "suffix":
-            return in_suffix(host, self.host)
-        return True
+    def covers(self, other):
+        if self.scheme and self.scheme != other.scheme:
+            return False
+        if self.kind == "DOMAIN":
+            return other.kind == "DOMAIN" and self.host == other.host
+        if self.kind in ("IP-CIDR", "IP-CIDR6"):
+            return self.kind == other.kind and self.host == other.host
+        if self.kind == "DOMAIN-SUFFIX":
+            suffix = other.host.partition(".")[2] if other.kind == "DOMAIN-WILDCARD" else other.host
+            return other.kind.startswith("DOMAIN") and in_suffix(suffix, self.host)
+        if not other.kind.startswith("DOMAIN"):
+            return False
 
-    def overlaps_suffix(self, suffix):
-        if self.mode == "exact":
-            return in_suffix(self.host, suffix)
-        if self.mode in ("suffix", "subdomains"):
-            return in_suffix(self.host, suffix) or in_suffix(suffix, self.host)
-        return True
+        if other.kind == "DOMAIN-WILDCARD":
+            if other.host == self.host:
+                return True
+            # 使用通配目标的固定后缀判断其全部子域是否已被例外覆盖。
+            host = other.host.partition(".")[2]
+            return self.host == "*." + host or matches_domain_wildcard(host, self.host)
+        return matches_domain_wildcard(other.host, self.host)
+
+    def render(self):
+        if self.kind in ("IP-CIDR", "IP-CIDR6"):
+            prefix = 32 if self.kind == "IP-CIDR" else 128
+            return self.kind, f"{self.host}/{prefix},no-resolve"
+        return self.kind, self.host
 
 
 def decode(source):
@@ -74,60 +83,38 @@ def in_suffix(host, suffix):
     return host == suffix or host.endswith("." + suffix)
 
 
-def exception_scope(rule):
-    regex = REGEX_HOST_SUFFIX.fullmatch(rule)
-    if regex:
-        return ExceptionScope(regex[1].replace(r"\.", "."), "subdomains")
-
-    match = DOMAIN_ANCHOR.fullmatch(rule)
-    if match:
-        host, tail = match.groups()
-        address = address_literal(host)
-        if not tail or tail.startswith(("^", "/", ":")):
-            if address:
-                mode = "suffix" if address.version == 4 else "exact"
-                return ExceptionScope(str(address), mode)
-            wildcard = WILDCARD.fullmatch(host)
-            if wildcard:
-                return ExceptionScope(wildcard[2], "subdomains")
-            if HOST.fullmatch(host):
-                return ExceptionScope(host, "suffix")
-
-    match = URL_ANCHOR.fullmatch(rule)
-    if match:
-        host, tail = match.groups()
-        address = address_literal(host)
-        if tail.startswith("/") and address:
-            return ExceptionScope(str(address), "exact")
-        if tail.startswith("/") and HOST.fullmatch(host):
-            return ExceptionScope(host, "exact")
-    return ExceptionScope()
+def matches_domain_wildcard(host, pattern):
+    # 按域名锚点匹配完整标签，避免同名片段越过域名边界。
+    label_pattern, _, suffix = pattern.partition(".")
+    while host.endswith("." + suffix):
+        label, _, host = host.partition(".")
+        if host == suffix:
+            return fnmatchcase(label, label_pattern)
+    return False
 
 
-def host_rule(rule, exceptions):
-    match = DOMAIN_ANCHOR.fullmatch(rule)
-    if not match or match[2] not in ("", "^", "^|"):
+def host_rule(rule):
+    domain = DOMAIN_ANCHOR.fullmatch(rule)
+    url = URL_ANCHOR.fullmatch(rule) if not domain else None
+    if domain:
+        host, tail = domain.groups()
+        scheme = ""
+    elif url:
+        prefix, host, tail = url.groups()
+        scheme = prefix.lstrip("|").partition(":")[0]
+    else:
         return None
-    host = match[1]
+    if tail not in HOST_ENDINGS:
+        return None
+
     address = address_literal(host)
     if address:
-        if any(scope.matches_host(str(address)) for scope in exceptions):
-            return None
         kind = "IP-CIDR" if address.version == 4 else "IP-CIDR6"
-        return kind, f"{address}/{address.max_prefixlen},no-resolve"
-
-    wildcard = WILDCARD.fullmatch(host)
-    if wildcard:
-        if any(scope.overlaps_suffix(wildcard[2]) for scope in exceptions):
-            return None
-        return "DOMAIN-WILDCARD", host
-
+        return HostRule(kind, str(address), scheme)
     if HOST.fullmatch(host):
-        if any(scope.matches_host(host) for scope in exceptions):
-            return None
-        if any(scope.overlaps_suffix(host) for scope in exceptions):
-            return "DOMAIN", host
-        return "DOMAIN-SUFFIX", host
+        return HostRule("DOMAIN" if scheme else "DOMAIN-SUFFIX", host, scheme)
+    if not scheme and WILDCARD.fullmatch(host):
+        return HostRule("DOMAIN-WILDCARD", host)
     return None
 
 
@@ -145,11 +132,15 @@ def remove_redundant(rules):
         if kind in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-WILDCARD"):
             if any(parent in suffixes for parent in parent_suffixes(host)):
                 continue
+        if kind == "DOMAIN-WILDCARD":
+            label, _, suffix = host.partition(".")
+            if label != "*" and "*." + suffix in wildcard_patterns:
+                continue
         if kind == "DOMAIN":
             if host in suffixes:
                 continue
             label, _, parent = host.partition(".")
-            if any(pattern.endswith("." + parent)
+            if any(pattern.partition(".")[2] == parent
                    and fnmatchcase(label, pattern.partition(".")[0])
                    for pattern in wildcard_patterns):
                 continue
@@ -165,20 +156,16 @@ def convert(lines):
             continue
         exception = line.startswith("@@")
         rule = line[2:] if exception else line
-        options = OPTIONS.search(rule)
-        if options:
-            if not exception:
-                continue
-            # 忽略例外的附加条件只会收窄输出。
-            rule = rule[:options.start()]
+        if OPTIONS.search(rule):
+            continue
+        parsed = host_rule(rule.lower())
+        if parsed:
+            (exceptions if exception else included).add(parsed)
 
-        rule = rule.lower()
-        if exception:
-            exceptions.add(exception_scope(rule))
-        else:
-            included.add(rule)
-
-    rules = {result for rule in included if (result := host_rule(rule, exceptions))}
+    rules = {
+        rule.render() for rule in included
+        if not any(exception.covers(rule) for exception in exceptions)
+    }
     return sorted(f"{kind},{value}" for kind, value in remove_redundant(rules))
 
 

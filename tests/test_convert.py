@@ -20,48 +20,60 @@ class ConversionTests(unittest.TestCase):
              "IP-CIDR,192.0.2.7/32,no-resolve", "IP-CIDR6,2001:db8::1/128,no-resolve"],
         )
 
-    def test_descendant_exceptions_keep_apex_and_safe_children(self):
+    def test_local_exceptions_keep_full_parent_coverage(self):
         self.check(
-            ["||example.test", "||www.example.test", "||safe.example.test",
-             "@@||www.example.test", "||unrelated.test", "||token.test", "@@||*.token.test"],
-            ["DOMAIN,example.test", "DOMAIN,token.test", "DOMAIN-SUFFIX,safe.example.test",
-             "DOMAIN-SUFFIX,unrelated.test"],
+            ["||google.com", "||www.google.com", "||safe.google.com",
+             "@@||adservice.google.com", "||token.test", "@@||*.token.test",
+             "||notgoogle.com"],
+            ["DOMAIN-SUFFIX,google.com", "DOMAIN-SUFFIX,token.test",
+             "DOMAIN-SUFFIX,notgoogle.com"],
         )
 
-    def test_exact_url_exception_and_wildcard_conflict(self):
+    def test_complete_exceptions_remove_covered_rules(self):
         self.check(
-            ["||example.test", "||cdn*.assets.test", "||other.test",
-             "@@|https://example.test/private", "@@||cdn1.assets.test"],
-            ["DOMAIN-SUFFIX,other.test"],
-        )
-        self.check(
-            ["||example.test", "@@|http://sub.example.test/private"],
-            ["DOMAIN,example.test"],
+            ["||example.test", "||sub.example.test", "||cdn*.example.test",
+             "|https://exact.example.test", "@@||example.test", "||notexample.test",
+             "||sub.tokens.test", "||cdn*.tokens.test", "@@||*.tokens.test",
+             "||sub.cdn1.assets.test", "||cdn*.assets.test", "@@||cdn*.assets.test"],
+            ["DOMAIN-SUFFIX,notexample.test"],
         )
 
-    def test_regex_exception_only_intersects_subdomains(self):
+    def test_partial_exceptions_do_not_remove_rules(self):
         self.check(
-            ["||example.test", "||abc.example.test", "||unrelated.test",
-             r"@@/^https?:\/\/(?=.*?(abc|xyz))[a-z0-9.-]+\.example\.test$"],
-            ["DOMAIN,example.test", "DOMAIN-SUFFIX,unrelated.test"],
+            ["||example.test", "||cdn*.assets.test", "@@|https://example.test/private",
+             "@@||cdn1.assets.test", "@@/unbounded/", "@@||example.test$third-party",
+             "@@||example.test:8080"],
+            ["DOMAIN-SUFFIX,example.test", "DOMAIN-WILDCARD,cdn*.assets.test"],
+        )
+
+    def test_scheme_only_rules_use_exact_hosts(self):
+        self.check(
+            ["|http://example.test", "|https://www.example.test^", "http://plain.test",
+             "|https://192.0.2.7", "|http://[2001:db8::1]", "https://unanchored.test",
+             "|https://*.wild.test", "|https://example.test.evil/private"],
+            ["DOMAIN,example.test", "DOMAIN,www.example.test", "DOMAIN,plain.test",
+             "IP-CIDR,192.0.2.7/32,no-resolve", "IP-CIDR6,2001:db8::1/128,no-resolve"],
+        )
+
+    def test_scheme_exception_requires_same_original_scheme(self):
+        self.check(
+            ["|http://example.test", "@@|http://example.test",
+             "||parent.test", "@@|http://parent.test",
+             "|https://other.test", "@@|http://other.test"],
+            ["DOMAIN-SUFFIX,parent.test", "DOMAIN,other.test"],
         )
 
     def test_ip_exceptions_and_domain_label_boundaries(self):
         self.check(
             ["||192.0.2.7", "||192.0.2.70", "||[2001:db8::1]",
-             "@@||192.0.2.7", "@@|https://[2001:0db8::1]/", "||notexample.test",
+             "@@||192.0.2.7", "@@||[2001:0db8::1]", "||notexample.test",
              "@@||example.test"],
             ["DOMAIN-SUFFIX,notexample.test", "IP-CIDR,192.0.2.70/32,no-resolve"],
         )
 
-    def test_unknown_exception_prevents_unsafe_output(self):
-        for exception in ("@@/unbounded/", "@@.url-fragment.test", "@@|http://example.test"):
-            with self.subTest(exception=exception):
-                self.check(["||example.test", "||192.0.2.7", exception], [])
-
     def test_skip_url_only_conditions(self):
         self.check(
-            ["||example.test", "|http://example2.test", "||example3.test:443",
+            ["||example.test", "|http://example2.test/", "||example3.test:443",
              "||example4.test/path", ".keyword.test", "|http://192.0.2.7/",
              r"/^https?:\/\/[^\/]+blogspot\.(.*)/", "||example5.test$third-party"],
             ["DOMAIN-SUFFIX,example.test"],
@@ -69,10 +81,17 @@ class ConversionTests(unittest.TestCase):
 
     def test_dedupe_by_domain_labels(self):
         lines = ["||example.test", "||sub.example.test", "||cdn*.example.test",
-                 "||EXAMPLE.TEST^", "||notexample.test"]
+                 "||EXAMPLE.TEST^", "|https://exact.example.test", "||notexample.test"]
         expected = ["DOMAIN-SUFFIX,example.test", "DOMAIN-SUFFIX,notexample.test"]
         self.check(lines, expected)
         self.check(reversed(lines), expected)
+
+    def test_broad_wildcard_removes_redundant_same_suffix_rules(self):
+        self.check(
+            ["||*.example.test", "||cdn*.example.test", "|https://cdn5.example.test",
+             "|https://example.test"],
+            ["DOMAIN-WILDCARD,*.example.test", "DOMAIN,example.test"],
+        )
 
     def test_validation_rejects_other_types_and_malformed_native_rules(self):
         for rule in ("URL-REGEX,^x", "AND,((DOMAIN,example.test))", "DOMAIN,example..test",

@@ -3,6 +3,7 @@ name: 更新 GFWList
 on:
   schedule:
     - cron: '23 * * * *'
+    - cron: '41 2 1 * *'
   workflow_dispatch:
 
 permissions:
@@ -40,3 +41,15 @@ jobs:
           git add -- GFWList.list
           git commit -m "更新 GFWList.list"
           git push origin HEAD:main
+
+  keep-schedule-active:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '41 2 1 * *')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 续期定时工作流
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/enable"

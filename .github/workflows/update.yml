@@ -1,0 +1,42 @@
+name: 更新 GFWList
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-gfwlist-main
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+      - name: 验证转换逻辑
+        run: python3 -B -m unittest discover -s tests
+      - name: 下载、转换并校验官方规则
+        run: |
+          curl --fail --silent --show-error --retry 3 --max-time 60 \
+            https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt \
+            --output "$RUNNER_TEMP/gfwlist.txt"
+          python3 convert.py "$RUNNER_TEMP/gfwlist.txt" "$RUNNER_TEMP/GFWList.list"
+      - name: 发布变更
+        run: |
+          if cmp -s "$RUNNER_TEMP/GFWList.list" GFWList.list; then
+            exit 0
+          fi
+          mv "$RUNNER_TEMP/GFWList.list" GFWList.list
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- GFWList.list
+          git commit -m "更新 GFWList.list"
+          git push origin HEAD:main

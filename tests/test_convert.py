@@ -1,87 +1,85 @@
 import base64
 import hashlib
-import re
 import unittest
 
 from convert import convert, decode, validate
 
 
-def url_matches(rules, url):
-    return any(
-        re.search(rule.split(",", 1)[1], url)
-        for rule in rules
-        if rule.startswith("URL-REGEX,")
-    )
-
-
 class ConversionTests(unittest.TestCase):
     def check(self, lines, expected):
         rules = convert(lines)
-        validate(rules)
         self.assertEqual(rules, sorted(expected))
+        if rules:
+            validate(rules)
 
-    def test_native_domain_ip_and_wildcard(self):
+    def test_domain_wildcard_and_ip(self):
         self.check(
-            ["||Example.Test^", "||192.0.2.7^", "||cdn*.assets.test"],
-            ["DOMAIN-SUFFIX,example.test", "IP-CIDR,192.0.2.7/32,no-resolve",
-             "DOMAIN-WILDCARD,cdn*.assets.test"],
+            ["||Example.Test^", "||cdn*.assets.test", "||192.0.2.7",
+             "||[2001:0db8::1]^"],
+            ["DOMAIN-SUFFIX,example.test", "DOMAIN-WILDCARD,cdn*.assets.test",
+             "IP-CIDR,192.0.2.7/32,no-resolve", "IP-CIDR6,2001:db8::1/128,no-resolve"],
         )
 
-    def test_exceptions_only_affect_related_domains(self):
+    def test_descendant_exceptions_keep_apex_and_safe_children(self):
         self.check(
-            ["||example.test", "||unrelated.test", "||whitelist.example.test",
-             "@@||whitelist.example.test", "||token.test", "@@||*.token.test"],
-            ["AND,((DOMAIN-SUFFIX,example.test),(NOT,(DOMAIN-SUFFIX,whitelist.example.test)))",
-             "DOMAIN-SUFFIX,unrelated.test", "DOMAIN,token.test"],
+            ["||example.test", "||www.example.test", "||safe.example.test",
+             "@@||www.example.test", "||unrelated.test", "||token.test", "@@||*.token.test"],
+            ["DOMAIN,example.test", "DOMAIN,token.test", "DOMAIN-SUFFIX,safe.example.test",
+             "DOMAIN-SUFFIX,unrelated.test"],
         )
 
-    def test_url_path_scheme_wildcard_and_keyword(self):
-        rules = convert(["|http://host.test/a*,b|", ".keyword.test", "|http://192.0.2.7/"])
-        validate(rules)
-        self.assertEqual(len(rules), 3)
-        self.assertTrue(url_matches(rules, "http://host.test/a1,b"))
-        self.assertFalse(url_matches(rules, "https://host.test/a1,b"))
-        self.assertFalse(url_matches(rules, "http://host.test/a1,b/"))
-        self.assertTrue(url_matches(rules, "http://site.test/x.keyword.test"))
-        self.assertFalse(url_matches(rules, "https://site.test/x.keyword.test"))
-        self.assertTrue(url_matches(rules, "http://192.0.2.7/"))
-        self.assertFalse(url_matches(rules, "https://192.0.2.7/"))
+    def test_exact_url_exception_and_wildcard_conflict(self):
+        self.check(
+            ["||example.test", "||cdn*.assets.test", "||other.test",
+             "@@|https://example.test/private", "@@||cdn1.assets.test"],
+            ["DOMAIN-SUFFIX,other.test"],
+        )
+        self.check(
+            ["||example.test", "@@|http://sub.example.test/private"],
+            ["DOMAIN,example.test"],
+        )
 
-    def test_url_boundary_and_partial_exception(self):
-        rules = convert(["||example.test", "@@|http://example.test/private", "@@||unrelated.test"])
-        self.assertEqual(len(rules), 1)
-        self.assertNotIn("unrelated", rules[0])
-        self.assertFalse(url_matches(rules, "http://example.test/private"))
-        self.assertTrue(url_matches(rules, "https://example.test/private"))
-        self.assertTrue(url_matches(rules, "http://sub.example.test/"))
-        self.assertFalse(url_matches(rules, "http://notexample.test/"))
-        self.assertFalse(url_matches(rules, "https://example.test.other/"))
-        self.assertFalse(url_matches(rules, "https://other.test/path/example.test"))
+    def test_regex_exception_only_intersects_subdomains(self):
+        self.check(
+            ["||example.test", "||abc.example.test", "||unrelated.test",
+             r"@@/^https?:\/\/(?=.*?(abc|xyz))[a-z0-9.-]+\.example\.test$"],
+            ["DOMAIN,example.test", "DOMAIN-SUFFIX,unrelated.test"],
+        )
 
-    def test_regex_exception_preserves_unrelated_native_rules(self):
-        rules = convert([
-            "||example.test", "||unrelated.test",
-            r"@@/^https?:\/\/(?=.*?(abc|xyz))[a-z0-9.-]+\.example\.test$",
-        ])
-        self.assertIn("DOMAIN-SUFFIX,unrelated.test", rules)
-        self.assertTrue(url_matches(rules, "https://safe.example.test"))
-        self.assertFalse(url_matches(rules, "https://abc.example.test"))
+    def test_ip_exceptions_and_domain_label_boundaries(self):
+        self.check(
+            ["||192.0.2.7", "||192.0.2.70", "||[2001:db8::1]",
+             "@@||192.0.2.7", "@@|https://[2001:0db8::1]/", "||notexample.test",
+             "@@||example.test"],
+            ["DOMAIN-SUFFIX,notexample.test", "IP-CIDR,192.0.2.70/32,no-resolve"],
+        )
 
-    def test_domain_wildcard_exception_stays_in_authority(self):
-        rules = convert(["|https://host.test/a", "@@||*.token.test"])
-        self.assertTrue(url_matches(rules, "https://host.test/a/.token.test"))
-        self.assertNotIn("token", rules[0])
+    def test_unknown_exception_prevents_unsafe_output(self):
+        for exception in ("@@/unbounded/", "@@.url-fragment.test", "@@|http://example.test"):
+            with self.subTest(exception=exception):
+                self.check(["||example.test", "||192.0.2.7", exception], [])
 
-    def test_raw_positive_regex(self):
-        rules = convert([r"/^https?:\/\/[^\/]+blogspot\.(.*)/"])
-        self.assertTrue(url_matches(rules, "https://example.blogspot.de/"))
-        self.assertFalse(url_matches(rules, "https://example.test/blogspot.de/"))
+    def test_skip_url_only_conditions(self):
+        self.check(
+            ["||example.test", "|http://example2.test", "||example3.test:443",
+             "||example4.test/path", ".keyword.test", "|http://192.0.2.7/",
+             r"/^https?:\/\/[^\/]+blogspot\.(.*)/", "||example5.test$third-party"],
+            ["DOMAIN-SUFFIX,example.test"],
+        )
 
-    def test_unsupported_rules_and_order(self):
-        lines = ["||example.test", r"/unsupported/", "||other.test", "||example.test"]
-        self.assertEqual(convert(lines), convert(reversed(lines)))
-        self.assertEqual(convert(lines), convert(["||example.test", "||other.test"]))
-        self.assertEqual(convert(["||example.test", "@@/unsupported/"]), [])
+    def test_dedupe_by_domain_labels(self):
+        lines = ["||example.test", "||sub.example.test", "||cdn*.example.test",
+                 "||EXAMPLE.TEST^", "||notexample.test"]
+        expected = ["DOMAIN-SUFFIX,example.test", "DOMAIN-SUFFIX,notexample.test"]
+        self.check(lines, expected)
+        self.check(reversed(lines), expected)
+
+    def test_validation_rejects_other_types_and_malformed_native_rules(self):
+        for rule in ("URL-REGEX,^x", "AND,((DOMAIN,example.test))", "DOMAIN,example..test",
+                     "IP-CIDR6,192.0.2.7/32,no-resolve", "DOMAIN-SUFFIX,example.test,PROXY",
+                     "IP-CIDR,192.0.2.7/99,no-resolve"):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                validate([rule])
 
     def test_checksum_rejects_corrupted_input(self):
         header = b"[AutoProxy 0.2.9]\n"
